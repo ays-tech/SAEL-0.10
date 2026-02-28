@@ -1,0 +1,569 @@
+/**
+ * dashboard/server.ts
+ *
+ * Lightweight HTTP + SSE server for the live dashboard.
+ * No heavy framework — just Node's built-in http module.
+ *
+ * Endpoints:
+ *   GET /          → serves dashboard HTML
+ *   GET /state     → returns current DashboardState as JSON
+ *   GET /stream    → SSE stream, pushes state every 3s
+ *
+ * Reads live data from:
+ *   - memory/registry.json      (agent status)
+ *   - memory/<agent>.json       (agent memory + last actions)
+ *   - memory/goals/<agent>.goal.json
+ *   - memory/inboxes/<agent>.inbox.json
+ *   - memory/debates/YYYY-MM-DD.debates.json
+ *   - logs/YYYY-MM-DD.log.json
+ */
+
+import * as http from "http";
+import * as fs from "fs";
+import * as path from "path";
+import fetch from "node-fetch";
+import { CodeEvolutionEngine } from "../engine/CodeEvolutionEngine";
+import { AgentName, DashboardState, DashboardAgentState, LogEntry, DebateResult, AgentRecord, AgentGoal, AgentMemory, PriceSnapshot } from "../types";
+
+const PORT       = parseInt(process.env.DASHBOARD_PORT || "4242");
+const MEMORY_DIR = path.resolve(__dirname, "../memory");
+const LOGS_DIR   = path.resolve(__dirname, "../logs");
+
+const VALID_AGENTS: AgentName[] = ["quant-agent", "liquidity-agent", "degen-agent"];
+
+// Server-side price cache
+let priceCache: PriceSnapshot[] = [];
+let priceCachedAt = 0;
+
+async function fetchPrices(): Promise<PriceSnapshot[]> {
+  if (Date.now() - priceCachedAt < 30000 && priceCache.length > 0) return priceCache;
+  try {
+    const res  = await fetch("https://api.coingecko.com/api/v3/simple/price?ids=solana,usd-coin,tether,bonk&vs_currencies=usd") as any;
+    if (!res.ok) return priceCache;
+    const data = await res.json() as any;
+    priceCache = [
+      { token: "SOL",  usd: data["solana"]?.usd  ?? 0, fetchedAt: new Date().toISOString() },
+      { token: "USDC", usd: data["usd-coin"]?.usd ?? 0, fetchedAt: new Date().toISOString() },
+      { token: "USDT", usd: data["tether"]?.usd   ?? 0, fetchedAt: new Date().toISOString() },
+      { token: "BONK", usd: data["bonk"]?.usd     ?? 0, fetchedAt: new Date().toISOString() },
+    ];
+    priceCachedAt = Date.now();
+  } catch { }
+  return priceCache;
+}
+
+const PORT        = parseInt(process.env.DASHBOARD_PORT || "4242");
+const MEMORY_DIR  = path.resolve(__dirname, "../memory");
+const LOGS_DIR    = path.resolve(__dirname, "../logs");
+
+const VALID_AGENTS: AgentName[] = ["quant-agent", "liquidity-agent", "degen-agent"];
+
+// ─── State builder ────────────────────────────────────────────────────────────
+
+function readJSON<T>(filePath: string, fallback: T): T {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    return JSON.parse(fs.readFileSync(filePath, "utf8")) as T;
+  } catch { return fallback; }
+}
+
+async function buildState(): Promise<DashboardState> {
+  await fetchPrices(); // refresh cache if stale
+  const registry = readJSON<Record<string, AgentRecord>>(
+    path.join(MEMORY_DIR, "registry.json"), {}
+  );
+
+  const agents: DashboardAgentState[] = VALID_AGENTS.map(name => {
+    const record  = registry[name];
+    const memory  = readJSON<Partial<AgentMemory>>(path.join(MEMORY_DIR, `${name}.json`), {});
+    const goal    = readJSON<AgentGoal | null>(path.join(MEMORY_DIR, "goals", `${name}.goal.json`), null);
+    const inbox   = readJSON<any[]>(path.join(MEMORY_DIR, "inboxes", `${name}.inbox.json`), []);
+    const unread  = inbox.filter((m: any) => !m.read).length;
+    const last    = memory.pastActions?.[0];
+
+    return {
+      name,
+      status:        record?.status ?? "idle",
+      balance:       memory.lastBalance ?? 0,
+      lastDecision:  last?.action ?? "—",
+      lastReasoning: last?.reason ?? "—",
+      sleepingUntil: record?.nextRunAt ?? null,
+      goal,
+      inboxCount:    unread,
+      runCount:      record?.runCount ?? 0,
+      lastTx:          last?.txHash ?? null,
+      lastExplorerUrl: last?.explorerUrl ?? null,
+    };
+  });
+
+  // Recent log entries
+  const today    = new Date().toISOString().split("T")[0];
+  const allLogs  = readJSON<LogEntry[]>(path.join(LOGS_DIR, `${today}.log.json`), []);
+  const recentLogs = allLogs.slice(-30).reverse();
+
+  // Recent debates
+  const debatesFile   = path.join(MEMORY_DIR, "debates", `${today}.debates.json`);
+  const recentDebates = readJSON<DebateResult[]>(debatesFile, []).slice(-5).reverse();
+
+  // Prices from any agent's last intel (read from log entries)
+  const priceEntries = recentLogs.filter(l => l.event === "wake" as any);
+
+  // Evolution history across all agents
+  const VALID_AGENTS_LOCAL: AgentName[] = ["quant-agent", "liquidity-agent", "degen-agent"];
+  const recentEvolutions = VALID_AGENTS_LOCAL.flatMap(n => CodeEvolutionEngine.loadHistory(n, 3))
+    .sort((a, b) => b.appliedAt.localeCompare(a.appliedAt))
+    .slice(0, 8);
+
+  return {
+    agents,
+    prices:         priceCache,
+    network:        (process.env.NETWORK === "mainnet" ? "mainnet" : "devnet") as any,
+    recentDebates,
+    recentEvolutions,
+    recentLogs,
+    lastUpdated:    new Date().toISOString(),
+  };
+}
+
+// ─── HTML dashboard ───────────────────────────────────────────────────────────
+
+const HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SAEL-lite | Agent Control Room</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Barlow+Condensed:wght@300;400;600;700&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg:       #040b0e;
+    --bg2:      #071218;
+    --bg3:      #0a1a22;
+    --border:   #0d2d3d;
+    --accent:   #00e5ff;
+    --accent2:  #ff6b35;
+    --accent3:  #39ff14;
+    --warn:     #ffcc00;
+    --danger:   #ff2d55;
+    --muted:    #3a6070;
+    --text:     #b0d8e8;
+    --textdim:  #4a7890;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Share Tech Mono', monospace;
+    font-size: 13px;
+    min-height: 100vh;
+    overflow-x: hidden;
+  }
+
+  /* Scanline effect */
+  body::before {
+    content: '';
+    position: fixed; inset: 0;
+    background: repeating-linear-gradient(0deg, transparent, transparent 2px, rgba(0,229,255,0.015) 2px, rgba(0,229,255,0.015) 4px);
+    pointer-events: none; z-index: 9999;
+  }
+
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 14px 24px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg2);
+  }
+  .logo { font-family: 'Barlow Condensed', sans-serif; font-weight: 700; font-size: 22px; color: var(--accent); letter-spacing: 3px; }
+  .logo span { color: var(--textdim); font-weight: 300; }
+  .live-badge { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--accent3); }
+  .live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent3); animation: pulse 1.5s ease-in-out infinite; }
+  @keyframes pulse { 0%,100%{opacity:1;transform:scale(1)} 50%{opacity:.4;transform:scale(.8)} }
+
+  .grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr;
+    grid-template-rows: auto auto;
+    gap: 1px;
+    background: var(--border);
+    border-top: 1px solid var(--border);
+  }
+
+  .panel {
+    background: var(--bg2);
+    padding: 16px;
+    min-height: 200px;
+  }
+  .panel.full   { grid-column: 1 / -1; }
+  .panel.half   { grid-column: span 2; }
+  .panel-label  { font-family: 'Barlow Condensed', sans-serif; font-size: 11px; font-weight: 600; letter-spacing: 2px; color: var(--muted); text-transform: uppercase; margin-bottom: 14px; }
+
+  /* Agent cards */
+  .agent-card {
+    border: 1px solid var(--border);
+    background: var(--bg3);
+    padding: 14px;
+    margin-bottom: 1px;
+    transition: border-color .2s;
+  }
+  .agent-card:hover { border-color: var(--accent); }
+  .agent-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+  .agent-name { font-family: 'Barlow Condensed', sans-serif; font-size: 16px; font-weight: 700; color: var(--accent); letter-spacing: 1px; }
+  .status-pill {
+    font-size: 10px; padding: 3px 8px; border-radius: 2px; letter-spacing: 1px; font-weight: 600;
+    font-family: 'Barlow Condensed', sans-serif;
+  }
+  .status-running  { background: rgba(57,255,20,.15); color: var(--accent3); border: 1px solid rgba(57,255,20,.3); }
+  .status-sleeping { background: rgba(0,229,255,.1); color: var(--accent); border: 1px solid rgba(0,229,255,.2); }
+  .status-idle     { background: rgba(58,96,112,.2); color: var(--muted); border: 1px solid var(--border); }
+  .status-error    { background: rgba(255,45,85,.15); color: var(--danger); border: 1px solid rgba(255,45,85,.3); }
+
+  .agent-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 10px; }
+  .stat { }
+  .stat-label { font-size: 10px; color: var(--textdim); letter-spacing: 1px; text-transform: uppercase; }
+  .stat-value { font-size: 15px; color: var(--text); margin-top: 2px; }
+  .stat-value.accent { color: var(--accent); }
+  .stat-value.green  { color: var(--accent3); }
+  .stat-value.warn   { color: var(--warn); }
+  .stat-value.danger { color: var(--danger); }
+
+  .goal-bar { margin-top: 10px; }
+  .goal-label { font-size: 10px; color: var(--muted); margin-bottom: 4px; }
+  .goal-track { height: 3px; background: var(--border); border-radius: 2px; overflow: hidden; }
+  .goal-fill  { height: 100%; background: var(--accent); border-radius: 2px; transition: width .5s ease; }
+  .goal-fill.warn { background: var(--warn); }
+  .goal-fill.danger { background: var(--danger); }
+
+  .reasoning {
+    font-size: 11px; color: var(--textdim); margin-top: 8px;
+    border-left: 2px solid var(--border); padding-left: 8px;
+    line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+
+  /* Debate feed */
+  .debate-item { border-left: 2px solid var(--accent2); padding: 10px 12px; margin-bottom: 8px; background: var(--bg3); }
+  .debate-header { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-bottom: 6px; }
+  .debate-consensus { font-family: 'Barlow Condensed', sans-serif; font-size: 16px; font-weight: 700; }
+  .consensus-swap { color: var(--accent); }
+  .consensus-none { color: var(--muted); }
+  .debate-dissent { font-size: 11px; color: var(--warn); margin-top: 4px; }
+  .debate-reasoning { font-size: 11px; color: var(--textdim); margin-top: 4px; line-height: 1.4; }
+
+  /* Log feed */
+  #log-feed { max-height: 280px; overflow-y: auto; }
+  #log-feed::-webkit-scrollbar { width: 4px; }
+  #log-feed::-webkit-scrollbar-track { background: var(--bg); }
+  #log-feed::-webkit-scrollbar-thumb { background: var(--border); }
+  .log-entry { display: flex; gap: 12px; padding: 5px 0; border-bottom: 1px solid rgba(13,45,61,.5); font-size: 11px; }
+  .log-time   { color: var(--textdim); flex-shrink: 0; width: 55px; }
+  .log-agent  { color: var(--accent); flex-shrink: 0; width: 100px; font-family: 'Barlow Condensed', sans-serif; font-size: 13px; }
+  .log-event  { flex-shrink: 0; width: 80px; }
+  .log-event.approved { color: var(--accent3); }
+  .log-event.failed   { color: var(--danger); }
+  .log-event.rejected { color: var(--warn); }
+  .log-event.skipped  { color: var(--muted); }
+  .log-reason { color: var(--textdim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* Price ticker */
+  .prices { display: flex; gap: 24px; flex-wrap: wrap; }
+  .price-item { display: flex; flex-direction: column; }
+  .price-token { font-size: 10px; color: var(--muted); letter-spacing: 2px; }
+  .price-usd   { font-family: 'Barlow Condensed', sans-serif; font-size: 22px; color: var(--text); }
+
+  /* Last updated */
+  #last-updated { font-size: 10px; color: var(--muted); }
+
+  .inbox-badge { display: inline-block; background: rgba(255,107,53,.2); color: var(--accent2); border: 1px solid rgba(255,107,53,.3); font-size: 10px; padding: 1px 5px; border-radius: 2px; margin-left: 6px; }
+  .tx-link { margin: 6px 0 4px; }
+  .tx-link a { color: var(--accent); font-size: 11px; text-decoration: none; border-bottom: 1px dashed var(--border); }
+  .tx-link a:hover { color: var(--accent3); }
+  .evo-item { border-left: 2px solid var(--accent3); padding: 8px 12px; margin-bottom: 6px; background: var(--bg3); }
+  .evo-header { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); margin-bottom: 4px; }
+  .evo-agent { font-family: 'Barlow Condensed', sans-serif; font-size: 14px; font-weight: 700; }
+  .evo-agent.success { color: var(--accent3); }
+  .evo-agent.failed  { color: var(--danger); }
+  .evo-target { font-size: 11px; color: var(--accent); margin-bottom: 3px; }
+  .evo-reasoning { font-size: 11px; color: var(--textdim); line-height: 1.4; }
+
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } .panel.half { grid-column: 1; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">SAEL<span>-lite</span> &nbsp;|&nbsp; AGENT CONTROL ROOM</div>
+  <div style="display:flex;gap:20px;align-items:center">
+    <span id="last-updated">connecting...</span>
+    <div id="network-badge" style="font-size:11px;padding:3px 8px;border-radius:2px;background:rgba(0,229,255,.1);color:var(--accent);border:1px solid rgba(0,229,255,.2)">DEVNET</div>
+    <div class="live-badge"><div class="live-dot"></div> LIVE</div>
+  </div>
+</header>
+
+<div class="grid">
+  <!-- Agent panels -->
+  <div class="panel" id="panel-quant">
+    <div class="panel-label">Quant Agent</div>
+    <div id="agent-quant-agent"></div>
+  </div>
+  <div class="panel" id="panel-liquidity">
+    <div class="panel-label">Liquidity Agent</div>
+    <div id="agent-liquidity-agent"></div>
+  </div>
+  <div class="panel" id="panel-degen">
+    <div class="panel-label">Degen Agent</div>
+    <div id="agent-degen-agent"></div>
+  </div>
+
+  <!-- Prices + Debates -->
+  <div class="panel">
+    <div class="panel-label">Market Prices</div>
+    <div class="prices" id="prices-display"></div>
+  </div>
+
+  <div class="panel half">
+    <div class="panel-label">Debate Chamber — Recent Consensus</div>
+    <div id="debate-feed"></div>
+  </div>
+
+  <!-- Evolution feed -->
+  <div class="panel full" style="border-top: 1px solid var(--border)">
+    <div class="panel-label" style="color: var(--accent3)">🧬 Self-Evolution Log — Agents Rewriting Their Own Code</div>
+    <div id="evolution-feed"><span style="color:var(--muted);font-size:12px">No evolutions yet. Agents will evolve when they detect repeated failures or capability gaps.</span></div>
+  </div>
+
+  <!-- Log feed -->
+  <div class="panel full">
+    <div class="panel-label">Execution Log</div>
+    <div id="log-feed"></div>
+  </div>
+</div>
+
+<script>
+const AGENTS = ["quant-agent","liquidity-agent","degen-agent"];
+
+function statusClass(s) {
+  if (s==="running") return "status-running";
+  if (s==="sleeping") return "status-sleeping";
+  if (s==="error") return "status-error";
+  return "status-idle";
+}
+
+function renderAgent(a) {
+  const goal      = a.goal;
+  const gainPct   = goal?.progress?.pctGain ?? 0;
+  const drawdown  = goal?.progress?.drawdownFromPeak ?? 0;
+  const barWidth  = Math.min(100, Math.max(0, gainPct + 50));
+  const barClass  = drawdown > 15 ? "danger" : drawdown > 8 ? "warn" : "";
+  const gainColor = gainPct > 0 ? "green" : gainPct < -5 ? "danger" : "warn";
+  const inbox     = a.inboxCount > 0 ? \`<span class="inbox-badge">\${a.inboxCount} msg</span>\` : "";
+  const sleepStr  = a.sleepingUntil ? "until " + new Date(a.sleepingUntil).toLocaleTimeString() : "—";
+
+  return \`
+  <div class="agent-card">
+    <div class="agent-header">
+      <span class="agent-name">\${a.name}\${inbox}</span>
+      <span class="status-pill \${statusClass(a.status)}">\${a.status.toUpperCase()}</span>
+    </div>
+    <div class="agent-stats">
+      <div class="stat"><div class="stat-label">Balance</div><div class="stat-value accent">\${a.balance.toFixed(4)} SOL</div></div>
+      <div class="stat"><div class="stat-label">P&L</div><div class="stat-value \${gainColor}">\${gainPct>=0?"+":""}\${gainPct.toFixed(1)}%</div></div>
+      <div class="stat"><div class="stat-label">Runs</div><div class="stat-value">\${a.runCount}</div></div>
+      <div class="stat"><div class="stat-label">Next wake</div><div class="stat-value" style="font-size:11px">\${sleepStr}</div></div>
+    </div>
+    \${goal ? \`
+    <div class="goal-bar">
+      <div class="goal-label">GOAL: \${(goal.objective||"").slice(0,60)}...</div>
+      <div class="goal-track"><div class="goal-fill \${barClass}" style="width:\${barWidth}%"></div></div>
+    </div>\` : ""}
+    \${a.lastExplorerUrl ? `<a class="tx-link" href="\${a.lastExplorerUrl}" target="_blank">🔗 View on Solscan ↗</a>` : ""}
+    <div class="reasoning">\${a.lastReasoning || "Waiting for first cycle..."}</div>
+  </div>\`;
+}
+
+function renderEvolution(e) {
+  const ok      = e.success;
+  const cls     = ok ? "success" : "failed";
+  const icon    = ok ? "✅" : "❌";
+  const time    = new Date(e.appliedAt).toLocaleTimeString();
+  const trigger = e.trigger?.replace(/_/g, " ") ?? "manual";
+  return `
+  <div class="evo-item">
+    <div class="evo-header"><span>${e.agentName} · ${trigger}</span><span>${time}</span></div>
+    <div class="evo-agent ${cls}">${icon} ${e.target?.replace(/_/g, " ").toUpperCase() ?? "UNKNOWN"}</div>
+    <div class="evo-target">Problem: ${(e.problem||"").slice(0,90)}</div>
+    <div class="evo-reasoning">${(e.reasoning||"").slice(0,120)}${(e.reasoning||"").length > 120 ? "…" : ""}</div>
+  </div>`;
+}
+
+function renderDebate(d) {
+  const action   = d.consensus?.action ?? "none";
+  const cls      = action !== "none" ? "consensus-swap" : "consensus-none";
+  const details  = action === "swap"
+    ? \`\${d.consensus.inputToken}→\${d.consensus.outputToken} \${d.consensus.amount}\`
+    : action === "none" ? "HOLD" : action.toUpperCase();
+  const dissent  = d.dissent?.length > 0 ? \`<div class="debate-dissent">Dissent: \${d.dissent.join(", ")}</div>\` : "";
+  const time     = new Date(d.completedAt).toLocaleTimeString();
+  return \`
+  <div class="debate-item">
+    <div class="debate-header"><span>DEBATE \${d.id?.slice(0,8)}</span><span>\${time}</span></div>
+    <div class="debate-consensus \${cls}">\${details}</div>
+    \${dissent}
+    <div class="debate-reasoning">\${(d.moderatorReasoning||"").slice(0,120)}...</div>
+  </div>\`;
+}
+
+function renderLog(entry) {
+  const time   = new Date(entry.timestamp).toLocaleTimeString();
+  const event  = entry.event?.toUpperCase() ?? "—";
+  const cls    = entry.status === "approved" ? "approved" : entry.status === "failed" ? "failed" : entry.status === "rejected" ? "rejected" : "skipped";
+  const reason = (entry.reason || entry.error || "").slice(0, 60);
+  return \`
+  <div class="log-entry">
+    <span class="log-time">\${time}</span>
+    <span class="log-agent">\${entry.agent}</span>
+    <span class="log-event \${cls}">\${event}</span>
+    <span class="log-reason">\${reason}</span>
+  </div>\`;
+}
+
+function renderPrices(prices) {
+  if (!prices || prices.length === 0) return "<span style='color:var(--muted)'>Fetching...</span>";
+  return prices.map(p => {
+    const fmt = p.usd < 0.01 ? p.usd.toFixed(8) : p.usd < 1 ? p.usd.toFixed(4) : p.usd.toFixed(2);
+    return \`<div class="price-item"><span class="price-token">\${p.token}</span><span class="price-usd">$\${fmt}</span></div>\`;
+  }).join("");
+}
+
+function update(state) {
+  const nb = document.getElementById("network-badge");
+  if (nb && state.network) {
+    nb.textContent = state.network.toUpperCase();
+    nb.style.color = state.network === "mainnet" ? "var(--danger)" : "var(--accent)";
+    nb.style.borderColor = state.network === "mainnet" ? "rgba(255,45,85,.3)" : "rgba(0,229,255,.2)";
+    nb.style.background = state.network === "mainnet" ? "rgba(255,45,85,.1)" : "rgba(0,229,255,.1)";
+  }
+  // Agents
+  for (const agent of state.agents || []) {
+    const el = document.getElementById("agent-" + agent.name);
+    if (el) el.innerHTML = renderAgent(agent);
+  }
+
+  // Debates
+  const debateFeed = document.getElementById("debate-feed");
+  if (debateFeed) {
+    if (state.recentDebates?.length > 0) {
+      debateFeed.innerHTML = state.recentDebates.map(renderDebate).join("");
+    } else {
+      debateFeed.innerHTML = "<span style='color:var(--muted);font-size:12px'>No debates yet. Agents debate when risk warnings arrive or big trades are proposed.</span>";
+    }
+  }
+
+  // Log
+  const logFeed = document.getElementById("log-feed");
+  if (logFeed) logFeed.innerHTML = (state.recentLogs || []).map(renderLog).join("");
+
+  // Prices
+  const pricesEl = document.getElementById("prices-display");
+  if (pricesEl) pricesEl.innerHTML = renderPrices(state.prices);
+
+  // Evolution feed
+  const evoFeed = document.getElementById("evolution-feed");
+  if (evoFeed && state.recentEvolutions) {
+    if (state.recentEvolutions.length > 0) {
+      evoFeed.innerHTML = state.recentEvolutions.map(renderEvolution).join("");
+    }
+  }
+
+  // Last updated
+  const lu = document.getElementById("last-updated");
+  if (lu) lu.textContent = "updated " + new Date(state.lastUpdated).toLocaleTimeString();
+}
+
+// Fetch prices from CoinGecko client-side (avoids server polling)
+async function fetchPrices() {
+  try {
+    const ids = "solana,usd-coin,tether,bonk";
+    const res  = await fetch(\`https://api.coingecko.com/api/v3/simple/price?ids=\${ids}&vs_currencies=usd\`);
+    const data = await res.json();
+    return [
+      { token: "SOL",  usd: data["solana"]?.usd ?? 0 },
+      { token: "USDC", usd: data["usd-coin"]?.usd ?? 0 },
+      { token: "USDT", usd: data["tether"]?.usd ?? 0 },
+      { token: "BONK", usd: data["bonk"]?.usd ?? 0 },
+    ];
+  } catch { return []; }
+}
+
+// SSE connection for live state
+let prices = [];
+const es = new EventSource("/stream");
+es.onmessage = async (e) => {
+  const state = JSON.parse(e.data);
+  if (prices.length === 0) prices = await fetchPrices();
+  state.prices = prices;
+  update(state);
+};
+es.onerror = () => {
+  document.getElementById("last-updated").textContent = "connection lost — reconnecting...";
+};
+
+// Refresh prices every 30s
+setInterval(async () => { prices = await fetchPrices(); }, 30000);
+</script>
+</body>
+</html>`;
+
+// ─── HTTP Server ──────────────────────────────────────────────────────────────
+
+const sseClients: http.ServerResponse[] = [];
+
+const server = http.createServer((req, res) => {
+  if (req.url === "/") {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(HTML);
+    return;
+  }
+
+  if (req.url === "/state") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    buildState().then(s => res.end(JSON.stringify(s)));
+    return;
+  }
+
+  if (req.url === "/stream") {
+    res.writeHead(200, {
+      "Content-Type":  "text/event-stream",
+      "Cache-Control": "no-cache",
+      "Connection":    "keep-alive",
+      "Access-Control-Allow-Origin": "*",
+    });
+
+    // Send initial state immediately
+    buildState().then(s => res.write(`data: ${JSON.stringify(s)}\n\n`));
+    sseClients.push(res);
+
+    req.on("close", () => {
+      const idx = sseClients.indexOf(res);
+      if (idx > -1) sseClients.splice(idx, 1);
+    });
+    return;
+  }
+
+  res.writeHead(404);
+  res.end("Not found");
+});
+
+// Push state to all SSE clients every 3s
+setInterval(async () => {
+  if (sseClients.length === 0) return;
+  const s    = await buildState();
+  const data = JSON.stringify(s);
+  for (const client of sseClients) {
+    try { client.write(`data: ${data}\n\n`); } catch { /* client disconnected */ }
+  }
+}, 3000);
+
+export function startDashboard(): void {
+  server.listen(PORT, () => {
+    console.log(`\n📊 Dashboard live → ${`http://localhost:${PORT}`}`);
+  });
+}

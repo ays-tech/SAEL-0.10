@@ -1,0 +1,34 @@
+{
+  "name": "sael-lite",
+  "version": "1.0.0",
+  "description": "Solana Agent Execution Layer — Autonomous Wallet Framework",
+  "main": "dist/cli/index.js",
+  "bin": {
+    "sael": "./dist/cli/index.js"
+  },
+  "scripts": {
+    "dashboard": "tsx cli/index.ts dashboard",
+    "build": "tsc",
+    "dev": "tsx cli/index.ts dashboard",
+    "setup:win": "copy .env.example .env && echo Done — edit .env with your keys",
+    "setup:unix": "cp .env.example .env && echo Done — edit .env with your keys"
+  },
+  "dependencies": {
+    "@solana/web3.js": "^1.95.4",
+    "bs58": "^6.0.0",
+    "chalk": "^4.1.2",
+    "commander": "^12.1.0",
+    "dotenv": "^16.4.5",
+    "node-fetch": "^2.7.0",
+    "ora": "^5.4.1",
+    "uuid": "^10.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/node-fetch": "^2.6.11",
+    "@types/uuid": "^10.0.0",
+    "ts-node": "^10.9.2",
+    "tsx": "^4.19.1",
+    "typescript": "^5.6.3"
+  }
+}
